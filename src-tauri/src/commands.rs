@@ -598,6 +598,8 @@ fn preview(rule: &Rule, config: &Config, limit: usize) -> Result<RulePreview, St
         &guards,
         &mut candidates,
     );
+    let excluded = config.exclusions_within(&folder);
+    candidates.retain(|file| !excluded.covers(file));
     // Sorted for the same reason `scan::discover` sorts: a preview that
     // reordered itself between runs would look like the rule had changed.
     candidates.sort();
@@ -1145,6 +1147,21 @@ mod tests {
         let preview = preview(&rule, &Config::default(), 10).unwrap();
         assert_eq!(preview.total, 1);
         assert!(preview.matches[0].ends_with("take.txt"));
+    }
+
+    #[test]
+    fn preview_leaves_out_globally_excluded_subfolders() {
+        let dir = tempfile::tempdir().unwrap();
+        seed(dir.path(), "fresh.txt");
+        seed(dir.path(), "a/skip/kept.txt");
+
+        let mut config = Config::default();
+        config.settings.max_directory_depth = 4;
+        config.add_excluded_folder(&dir.path().join("a").join("skip"));
+
+        let preview = preview(&rule_at(dir.path()), &config, 10).unwrap();
+        assert_eq!(preview.total, 1);
+        assert!(preview.matches[0].ends_with("fresh.txt"));
     }
 
     #[test]
