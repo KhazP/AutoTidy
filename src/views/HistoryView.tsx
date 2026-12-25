@@ -122,12 +122,12 @@ export function HistoryView() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const wantsFocus = useRef(false);
 
-  const fetchPage = useCallback(async (offset: number, replace: boolean) => {
+  const fetchPage = useCallback(async (offset: number, replace: boolean, limit = PAGE_SIZE) => {
     if (inFlight.current) return;
     inFlight.current = true;
     setLoading(true);
     try {
-      const page = await historyPage(offset, PAGE_SIZE);
+      const page = await historyPage(offset, limit);
       setRecords((prev) => (replace ? page.records : [...prev, ...page.records]));
       // An empty page means the backend has nothing more at this offset. Believe
       // that over the reported total, or the prefetch effect would re-request
@@ -225,14 +225,17 @@ export function HistoryView() {
   const lastVisibleIndex =
     virtualItems.length > 0 ? (virtualItems[virtualItems.length - 1]?.index ?? -1) : -1;
 
-  // Pull the next chunk once the viewport nears the end of what is loaded.
+  // Pull the next chunk once the viewport nears the end of what is loaded. A
+  // filter can leave too few rows to get away from the end, and every page costs
+  // the backend a parse of the whole file, so then the rest comes in one call.
+  const filtering = globalFilter !== "" || columnFilters.length > 0;
   useEffect(() => {
     if (loading || error !== null) return;
     if (records.length >= total) return;
     if (lastVisibleIndex >= rows.length - PREFETCH_ROWS) {
-      void fetchPage(records.length, false);
+      void fetchPage(records.length, false, filtering ? total - records.length : PAGE_SIZE);
     }
-  }, [lastVisibleIndex, rows.length, records.length, total, loading, error, fetchPage]);
+  }, [lastVisibleIndex, rows.length, records.length, total, loading, error, filtering, fetchPage]);
 
   // Runs after every render on purpose: the ref guard makes it a no-op except
   // on the render where a keyboard-selected row finally exists in the DOM.
