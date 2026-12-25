@@ -125,7 +125,7 @@ pub fn scan_rule(
     let guards = guard_paths(rule, template, &folder);
     let now = SystemTime::now();
 
-    let files = match discover(&folder, opts, &guards) {
+    let mut files = match discover(&folder, opts, &guards) {
         Ok(files) => files,
         Err(e) => {
             report
@@ -134,6 +134,9 @@ pub fn scan_rule(
             return;
         }
     };
+
+    let excluded = config.exclusions_within(&folder);
+    files.retain(|file| !excluded.covers(file));
 
     for file in files {
         // Per-file cancellation, matching worker.py's `_stop_event` check
@@ -295,6 +298,7 @@ impl<'a> FolderCleaner<'a> {
         });
 
         let mut simulated_deleted: HashSet<PathBuf> = HashSet::new();
+        let excluded = self.config.exclusions_within(self.folder);
 
         for dir in dirs {
             if self.opts.cancelled() {
@@ -309,7 +313,7 @@ impl<'a> FolderCleaner<'a> {
             {
                 continue;
             }
-            if self.config.is_globally_excluded(&dir) {
+            if excluded.covers(&dir) {
                 continue;
             }
             if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
@@ -898,5 +902,71 @@ mod tests {
             dest_sub.exists(),
             "destination archive folder must be preserved"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Global exclusions below a watched folder
+    // -----------------------------------------------------------------------
+
+    /// `a/b/skip` (depth 3) holds a file, a nested file and an empty folder;
+    /// `top.txt` and `a/b/other.txt` sit outside it.
+    fn nested_exclusion(exclude: impl Fn(&Path, &mut Config)) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let skip = dir.path().join("a").join("b").join("skip");
+        std::fs::create_dir_all(skip.join("sub")).unwrap();
+        std::fs::create_dir_all(skip.join("empty")).unwrap();
+        std::fs::write(dir.path().join("top.txt"), b"x").unwrap();
+        std::fs::write(dir.path().join("a/b/other.txt"), b"x").unwrap();
+        std::fs::write(skip.join("deep.txt"), b"x").unwrap();
+        std::fs::write(skip.join("sub").join("deeper.txt"), b"x").unwrap();
+
+        let mut rule = Rule::new(dir.path().to_string_lossy().into_owned());
+        rule.delete_empty_folders = true;
+        rule.action = Action::DeletePermanently;
+        rule.pattern = "*.txt".into();
+        rule.age_days = 0;
+        rule.rule_logic = crate::config::RuleLogic::And;
+
+        let mut config = Config::default();
+        exclude(&skip, &mut config);
+        let opts = ScanOptions {
+            max_depth: 9,
+            ..Default::default()
+        };
+        let mut report = ScanReport::default();
+        scan_rule(&rule, &config, "run-excluded", &opts, &mut report);
+
+        assert_eq!(report.processed, 2, "{:?}", report.records);
+        assert!(!dir.path().join("top.txt").exists(), "outside: processed");
+        assert!(skip.join("deep.txt").exists(), "excluded file was deleted");
+        assert!(
+            skip.join("sub/deeper.txt").exists(),
+            "nested file was deleted"
+        );
+        assert!(
+            skip.join("empty").exists(),
+            "excluded empty folder was deleted"
+        );
+        dir
+    }
+
+    #[test]
+    fn a_globally_excluded_subfolder_is_left_alone() {
+        let dir = nested_exclusion(|skip, config| {
+            config.add_excluded_folder(skip);
+        });
+        assert!(
+            !dir.path().join("a/b/other.txt").exists(),
+            "sibling: processed"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_excluded_subfolder_matches_regardless_of_case() {
+        nested_exclusion(|skip, config| {
+            let upper = skip.to_string_lossy().to_uppercase();
+            config.excluded_folders.push(upper);
+        });
     }
 }

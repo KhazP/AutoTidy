@@ -401,6 +401,20 @@ impl Config {
             .any(|e| normalize(Path::new(e)) == target)
     }
 
+    /// The global exclusions at or below `root`: what a walk of `root` must
+    /// leave alone, along with everything inside it.
+    pub fn exclusions_within(&self, root: &Path) -> Exclusions {
+        let root = fold_case(root);
+        Exclusions(
+            self.excluded_folders
+                .iter()
+                .filter(|e| !e.trim().is_empty())
+                .map(|e| fold_case(Path::new(e)))
+                .filter(|e| e.starts_with(&root))
+                .collect(),
+        )
+    }
+
     pub fn find_rule(&self, path: &str) -> Option<&Rule> {
         self.folders.iter().find(|r| r.path == path)
     }
@@ -433,6 +447,30 @@ impl Config {
         let before = self.folders.len();
         self.folders.retain(|r| r.path != path);
         self.folders.len() != before
+    }
+}
+
+/// See [`Config::exclusions_within`].
+pub struct Exclusions(Vec<PathBuf>);
+
+impl Exclusions {
+    /// True when `path` is an excluded folder or anything inside one.
+    pub fn covers(&self, path: &Path) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let path = fold_case(path);
+        self.0.iter().any(|e| path.starts_with(e))
+    }
+}
+
+/// [`normalize`], lowercased on Windows where paths ignore case.
+fn fold_case(path: &Path) -> PathBuf {
+    let path = normalize(path);
+    if cfg!(windows) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path
     }
 }
 
