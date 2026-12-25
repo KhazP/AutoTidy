@@ -59,16 +59,23 @@ export function UndoView() {
     void loadRuns();
   }, [loadRuns, dataRevision]);
 
+  // `run_actions` answers off the main thread, so replies can arrive out of
+  // order. Only the latest request may fill the list the Undo button acts on.
+  const actionsRequest = useRef(0);
+
   const loadActions = useCallback(async (runId: string) => {
+    const request = ++actionsRequest.current;
     setActionsLoading(true);
     setActions(null);
     try {
-      setActions(await runActions(runId));
+      const next = await runActions(runId);
+      if (request !== actionsRequest.current) return;
+      setActions(next);
       setActionsError(null);
     } catch (err) {
-      setActionsError(errorMessage(err));
+      if (request === actionsRequest.current) setActionsError(errorMessage(err));
     } finally {
-      setActionsLoading(false);
+      if (request === actionsRequest.current) setActionsLoading(false);
     }
   }, []);
 

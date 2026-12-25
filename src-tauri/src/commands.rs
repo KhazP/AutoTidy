@@ -456,9 +456,14 @@ fn build_rule_templates(folders: &UserFolders) -> serde_json::Value {
 
 // ---------------------------------------------------------------------------
 // Engine
+//
+// `(async)` moves a command off the main thread, so a slow one does not freeze
+// the window. Everything that waits on `state.engine` is marked, because a stop
+// holds that lock for up to `SHUTDOWN_GRACE`. The config commands stay on the
+// main thread, which keeps their load-mutate-save calls in order.
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn engine_status(state: tauri::State<'_, AppState>) -> Result<EngineStatus, String> {
     Ok(current_status(&state))
 }
@@ -477,7 +482,7 @@ pub fn current_status(state: &AppState) -> EngineStatus {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn start_monitoring(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -505,7 +510,7 @@ pub fn start_engine(app: &tauri::AppHandle, state: &AppState) -> Result<(), Stri
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn stop_monitoring(state: tauri::State<'_, AppState>) -> Result<(), String> {
     stop_engine(&state, crate::SHUTDOWN_GRACE)
 }
@@ -532,7 +537,7 @@ pub fn stop_engine(state: &AppState, timeout: std::time::Duration) -> Result<(),
 }
 
 /// Run a scan immediately, without waiting for the interval.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_now(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
     let guard = state
         .engine
@@ -563,7 +568,7 @@ pub fn scan_now(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Res
 
 /// Dry-evaluate a rule the user is editing — 1.5.0's "Preview Matches" button.
 /// Must never touch the filesystem.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn preview_rule(
     state: tauri::State<'_, AppState>,
     rule: Rule,
@@ -709,7 +714,7 @@ fn is_guarded(path: &Path, guards: &BTreeSet<PathBuf>) -> bool {
 // History & undo
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn history_page(
     state: tauri::State<'_, AppState>,
     offset: usize,
@@ -731,12 +736,12 @@ pub fn history_page(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_runs(state: tauri::State<'_, AppState>) -> Result<Vec<RunSummary>, String> {
     undo::list_runs(&history_log(&state)).map_err(|e| fail("list runs", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn run_actions(
     state: tauri::State<'_, AppState>,
     run_id: String,
@@ -754,9 +759,14 @@ pub fn run_actions(
 /// The per-record loop is deliberate rather than a call to `undo_batch`: the
 /// batch reports only counts and messages, and there is no way to tell from it
 /// *which* records succeeded, which is exactly what the history lines need.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn undo_run(state: tauri::State<'_, AppState>, run_id: String) -> Result<BatchResult, String> {
-    let log = history_log(&state);
+    undo_whole_run(&state, run_id)
+}
+
+fn undo_whole_run(state: &AppState, run_id: String) -> Result<BatchResult, String> {
+    let _undo = state.begin_undo()?;
+    let log = history_log(state);
     let actions = undo::run_actions(&log, &run_id).map_err(|e| fail("read run", e))?;
 
     let mut result = BatchResult {
@@ -807,13 +817,18 @@ pub fn undo_run(state: tauri::State<'_, AppState>, run_id: String) -> Result<Bat
 }
 
 /// Undo one action. Same history-logging obligation as `undo_run`.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn undo_one(
     state: tauri::State<'_, AppState>,
     record: HistoryRecord,
 ) -> Result<String, String> {
-    let message = undo::undo_action(&record).map_err(|e| fail("undo action", e))?;
-    log_undo(&history_log(&state), &record, &message);
+    undo_single(&state, &record)
+}
+
+fn undo_single(state: &AppState, record: &HistoryRecord) -> Result<String, String> {
+    let _undo = state.begin_undo()?;
+    let message = undo::undo_action(record).map_err(|e| fail("undo action", e))?;
+    log_undo(&history_log(state), record, &message);
     Ok(message)
 }
 
@@ -1533,5 +1548,35 @@ mod tests {
             assert!(!path.contains('%'), "{path}");
             assert!(!path.contains('['), "{path}");
         }
+    }
+
+    // --- undo -------------------------------------------------------------
+
+    #[test]
+    fn a_second_undo_is_refused_while_one_is_running() {
+        let data = tempfile::tempdir().unwrap();
+        let state = AppState::new(ConfigStore::new(data.path()));
+        let archived = seed(data.path(), "archive/a.txt");
+        let original = data.path().join("a.txt");
+        let record: HistoryRecord = serde_json::from_value(json!({
+            "original_path": original,
+            "destination_path": archived,
+            "action_taken": "MOVED",
+            "status": "SUCCESS",
+            "run_id": "run-1",
+            "timestamp": "2026-12-01T10:00:00Z",
+        }))
+        .unwrap();
+        history_log(&state).append(&record).unwrap();
+
+        let running = state.begin_undo().unwrap();
+        assert!(undo_whole_run(&state, "run-1".to_string()).is_err());
+        assert!(undo_single(&state, &record).is_err());
+        assert!(archived.exists() && !original.exists(), "nothing may move");
+
+        drop(running);
+        let result = undo_whole_run(&state, "run-1".to_string()).unwrap();
+        assert_eq!(result.success_count, 1);
+        assert!(original.exists() && !archived.exists());
     }
 }

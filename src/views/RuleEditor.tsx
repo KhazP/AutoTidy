@@ -292,17 +292,21 @@ export function RuleEditor({
     }
   }
 
+  const previewRequest = useRef(0);
+
   async function runPreview() {
+    const request = ++previewRequest.current;
     setPreviewOpen(true);
     setPreviewBusy(true);
     setPreviewError(null);
     setPreview(null);
     try {
-      setPreview(await previewRule(draft, PREVIEW_LIMIT));
+      const next = await previewRule(draft, PREVIEW_LIMIT);
+      if (request === previewRequest.current) setPreview(next);
     } catch (err) {
-      setPreviewError(errorMessage(err));
+      if (request === previewRequest.current) setPreviewError(errorMessage(err));
     } finally {
-      setPreviewBusy(false);
+      if (request === previewRequest.current) setPreviewBusy(false);
     }
   }
 

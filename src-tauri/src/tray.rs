@@ -201,6 +201,9 @@ pub fn show_window(app: &AppHandle) {
 pub fn quit(app: &AppHandle) {
     tracing::info!("quit requested; shutting down");
     stop_for_quit(app);
+    // Undo runs off the main thread, so it can still be moving files here.
+    let state = app.state::<AppState>();
+    let _undo = state.wait_for_undo();
     app.exit(0);
 }
 
